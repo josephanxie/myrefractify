@@ -1,0 +1,10 @@
+__pycache__/
+*.spec
+build/
+dist/
+.venv/
+.idea/
+.vscode/
+*.log
+debug_*.png
+RefractifyWindows.spec
