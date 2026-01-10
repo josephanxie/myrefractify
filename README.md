@@ -10,11 +10,23 @@ Refractify Windows is a standalone desktop application that simulates **Myopic D
 *   **Adaptive Frame Rate**: Syncs to your monitor's refresh rate (Hz) for smooth performance.
 *   **Smart Saving**: Discards dropped frames to ensure low latency and responsive mouse movement.
 *   **Max FPS Control**: Configurable frame rate limit to save battery and CPU.
+*   **GPU Acceleration (NVIDIA)**: Automatically detects and uses NVIDIA GPUs (via CUDA) for massive performance gains.
 
 ## 🚀 How to Use
 
-1.  Run `RefractifyWindows.exe`.
-2.  Configure your screen settings:
+### Standard (CPU)
+1.  Run `RefractifyWindows_v2.7_Pool.exe`.
+2.  Works on ANY Windows PC.
+3.  Uses 4-core CPU processing.
+
+### Performance (GPU)
+1.  **Requirements**: NVIDIA Graphics Card + CUDA Drivers.
+2.  Run `RefractifyWindows_GPU.exe`.
+3.  Offloads all blur processing to the GPU, leaving CPU free for other tasks.
+4.  *Note: If no GPU is found, it falls back to CPU mode automatically.*
+
+## ⚙️ Configuration
+1.  Configure your screen settings:
     *   **Screen Diagonal**: The size of your monitor in inches.
     *   **Viewing Distance**: How far away you sit (cm).
     *   **Pupil Size**: Your estimated pupil size (default 6.5mm).

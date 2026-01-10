@@ -14,20 +14,31 @@ import ctypes
 from logic import RefractifyLogic
 
 # Setup Logging
-logging.basicConfig(filename='refractify_debug_pool.log', level=logging.DEBUG, 
+logging.basicConfig(filename='refractify_debug_gpu.log', level=logging.DEBUG, 
                     format='%(asctime)s %(levelname)s: %(message)s')
+
+# Try importing CuPy for GPU Acceleration
+HAS_GPU = False
+try:
+    import cupy as cp
+    from cupyx.scipy.ndimage import gaussian_filter
+    HAS_GPU = True
+    logging.info("CuPy imported successfully. GPU Acceleration AVAILABLE.")
+except ImportError:
+    logging.info("CuPy not found. GPU Acceleration UNAVAILABLE. Falling back to CPU.")
+except Exception as e:
+    logging.error(f"CuPy import error: {e}")
 
 # Windows API constants
 WDA_NONE = 0x00000000
 WDA_MONITOR = 0x00000001
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
-NUM_WORKERS = 4
+NUM_WORKERS_CPU = 4
 
-class ProcessingWorker(QObject):
-    # Signals
-    result_ready = pyqtSignal(int, QImage) # frame_id, image
-    finished_processing = pyqtSignal(int) # worker_index
+class ProcessingWorkerCPU(QObject):
+    result_ready = pyqtSignal(int, QImage)
+    finished_processing = pyqtSignal(int)
     
     def __init__(self, worker_index):
         super().__init__()
@@ -36,26 +47,19 @@ class ProcessingWorker(QObject):
 
     def process_frame(self, frame_id, img_array, config):
         try:
-            # 2. Process
-            res_x = config['res_x']
-            res_y = config['res_y']
-            diag = config['diag_inch']
-            dist = config['dist_cm']
-            pupil = config['pupil_mm']
-            strength = config['strength']
-            
+            res_x, res_y, diag, dist, pupil, strength = (
+                config['res_x'], config['res_y'], config['diag_inch'], 
+                config['dist_cm'], config['pupil_mm'], config['strength']
+            )
             blur_b, blur_g = self.logic.calculate_blur_radii(res_x, res_y, diag, dist, pupil)
             
-            # OpenCV Blur
             b, g, r, a = cv2.split(img_array)
-            
             if blur_b > 0.1:
                 k = int(blur_b * 6) | 1
                 b = cv2.GaussianBlur(b, (k, k), blur_b)
             if blur_g > 0.1:
                 k = int(blur_g * 6) | 1
                 g = cv2.GaussianBlur(g, (k, k), blur_g)
-            
             merged = cv2.merge([b, g, r, a])
             
             if strength < 1.0:
@@ -64,24 +68,95 @@ class ProcessingWorker(QObject):
             else:
                 processed = merged
 
-            # 3. Convert to QImage
             h, w, c = processed.shape
-            qImg = QImage(processed.data, w, h, 4 * w, QImage.Format.Format_ARGB32)
-            qImg_copy = qImg.copy() # Deep copy
-            
-            self.result_ready.emit(frame_id, qImg_copy)
-            
+            qImg = QImage(processed.data, w, h, 4 * w, QImage.Format.Format_ARGB32).copy()
+            self.result_ready.emit(frame_id, qImg)
         except Exception as e:
-            logging.error(f"Worker {self.worker_index} Error: {e}")
+            logging.error(f"CPU Worker {self.worker_index} Error: {e}")
         finally:
             self.finished_processing.emit(self.worker_index)
 
-class RefractifyOverlay(QMainWindow):
-    request_process_signal = pyqtSignal(int, np.ndarray, dict)
+class ProcessingWorkerGPU(QObject):
+    result_ready = pyqtSignal(int, QImage)
+    finished_processing = pyqtSignal(int)
     
+    def __init__(self, worker_index):
+        super().__init__()
+        self.worker_index = worker_index
+        self.logic = RefractifyLogic()
+
+    def process_frame(self, frame_id, img_array, config):
+        try:
+            res_x, res_y, diag, dist, pupil, strength = (
+                config['res_x'], config['res_y'], config['diag_inch'], 
+                config['dist_cm'], config['pupil_mm'], config['strength']
+            )
+            blur_b, blur_g = self.logic.calculate_blur_radii(res_x, res_y, diag, dist, pupil)
+            
+            # GPU Code
+            # 1. Upload to GPU
+            img_gpu = cp.asarray(img_array)
+            
+            # 2. Split (Slice on GPU is fast)
+            # img_gpu is (H, W, 4) -> BGRA
+            b_gpu = img_gpu[:, :, 0]
+            g_gpu = img_gpu[:, :, 1]
+            r_gpu = img_gpu[:, :, 2]
+            a_gpu = img_gpu[:, :, 3]
+            
+            # 3. Blur
+            if blur_b > 0.1:
+                b_gpu = gaussian_filter(b_gpu, sigma=blur_b)
+            if blur_g > 0.1:
+                g_gpu = gaussian_filter(g_gpu, sigma=blur_g)
+                
+            # 4. Merge & Blend
+            # We can stack them back
+            merged_gpu = cp.stack([b_gpu, g_gpu, r_gpu, a_gpu], axis=2)
+            
+            if strength < 1.0:
+                # Weighted add: dst = src1*alpha + src2*beta
+                # img_gpu * (1-strength) + merged_gpu * strength
+                # CuPy supports element-wise ops
+                final_gpu = img_gpu * (1.0 - strength) + merged_gpu * strength
+                processed_gpu = final_gpu.astype(cp.uint8)
+            else:
+                processed_gpu = merged_gpu
+                
+            # 5. Download to CPU
+            processed = cp.asnumpy(processed_gpu)
+            
+            # 6. QImage
+            h, w, c = processed.shape
+            # Must ensure data type is uint8 and contiguous
+            if processed.dtype != np.uint8:
+                processed = processed.astype(np.uint8)
+            
+            qImg = QImage(processed.data, w, h, 4 * w, QImage.Format.Format_ARGB32).copy()
+            self.result_ready.emit(frame_id, qImg)
+            
+        except Exception as e:
+            logging.error(f"GPU Worker {self.worker_index} Error: {e}")
+        finally:
+            self.finished_processing.emit(self.worker_index)
+
+
+class RefractifyOverlay(QMainWindow):
     def __init__(self, screen_index=0, target_screen=None):
         super().__init__()
-        logging.info(f"Overlay Limit: {NUM_WORKERS} Threads")
+        
+        # Decide Mode
+        self.use_gpu = HAS_GPU
+        self.num_workers = 1 if self.use_gpu else NUM_WORKERS_CPU
+        # GPU is usually fast enough with 1 worker pipeline (upload/compute/download).
+        # Multiple GPU workers might contend for VRAM or context, but CuPy handles streams.
+        # Let's start with 1 GPU worker or 2? 
+        # Upload/Download is the bottleneck (PCIe). 
+        # Let's try 2 GPU workers to pipeline transfer and compute.
+        if self.use_gpu:
+            self.num_workers = 2
+            
+        logging.info(f"Overlay Init. GPU Mode: {self.use_gpu}. Workers: {self.num_workers}")
         
         self.screen_index = screen_index
         self.sct = mss.mss()
@@ -115,35 +190,25 @@ class RefractifyOverlay(QMainWindow):
         # Thread Pool Setup
         self.threads = []
         self.workers = []
-        self.worker_signals = [] # List of signals to specific workers
         
-        # To round-robin, we need specific signals for each worker so they don't ALL grab the task
-        # OR we use separate QObjects.
-        # Yes, standard QThread pattern: 1 Worker per Thread.
-        
-        for i in range(NUM_WORKERS):
+        for i in range(self.num_workers):
             thread = QThread()
-            worker = ProcessingWorker(i)
+            if self.use_gpu:
+                worker = ProcessingWorkerGPU(i)
+            else:
+                worker = ProcessingWorkerCPU(i)
+                
             worker.moveToThread(thread)
-            
             worker.finished_processing.connect(self.worker_finished)
             worker.result_ready.connect(self.handle_frame_result)
-            
             thread.start()
             
             self.threads.append(thread)
             self.workers.append(worker)
             
         self.init_signals()
-            
-        # We need a way to emit to specific worker.
-        # Let's create a list of Bound Signals? No, signals are class attributes.
-        # Workaround:
-        # We keep it simple. We will use `QMetaObject.invokeMethod` which is thread-safe for Slots if connection type is Queued.
-        # But invokeMethod from Python PyQt6 is verbose.
-        # Alternative: Just have N signals on THIS class.
         
-        self.worker_ready = [True] * NUM_WORKERS
+        self.worker_ready = [True] * self.num_workers
         self.next_worker_idx = 0
         self.frame_counter = 0
         self.last_displayed_frame = -1
@@ -156,22 +221,17 @@ class RefractifyOverlay(QMainWindow):
         
         self.setup_window_ex_style()
 
-    # Define signals for each worker (static)
-    # 4 workers max for now
+    # Signals for up to 4 workers (reused for GPU or CPU)
     sig_w0 = pyqtSignal(int, np.ndarray, dict)
     sig_w1 = pyqtSignal(int, np.ndarray, dict)
     sig_w2 = pyqtSignal(int, np.ndarray, dict)
     sig_w3 = pyqtSignal(int, np.ndarray, dict)
     
-    # In init, connect them
-    # Override Init to connect signals
-    
     def init_signals(self):
-        # Called after workers created
-        if NUM_WORKERS >= 1: self.sig_w0.connect(self.workers[0].process_frame)
-        if NUM_WORKERS >= 2: self.sig_w1.connect(self.workers[1].process_frame)
-        if NUM_WORKERS >= 3: self.sig_w2.connect(self.workers[2].process_frame)
-        if NUM_WORKERS >= 4: self.sig_w3.connect(self.workers[3].process_frame)
+        if self.num_workers >= 1: self.sig_w0.connect(self.workers[0].process_frame)
+        if self.num_workers >= 2: self.sig_w1.connect(self.workers[1].process_frame)
+        if self.num_workers >= 3: self.sig_w2.connect(self.workers[2].process_frame)
+        if self.num_workers >= 4: self.sig_w3.connect(self.workers[3].process_frame)
 
     def update_timer_interval(self):
         fps_limit = self.current_config['fps_limit']
@@ -183,24 +243,20 @@ class RefractifyOverlay(QMainWindow):
         if self.current_config['strength'] <= 0.01:
             return
 
-        # Find next available worker
-        # Round robin check
         start_idx = self.next_worker_idx
         chosen_worker = -1
         
-        for i in range(NUM_WORKERS):
-            idx = (start_idx + i) % NUM_WORKERS
+        for i in range(self.num_workers):
+            idx = (start_idx + i) % self.num_workers
             if self.worker_ready[idx]:
                 chosen_worker = idx
                 break
         
         if chosen_worker == -1:
-            # All busy, drop frame (or queue it? Drop for latency)
-            # logging.debug("All workers busy, dropping frame")
             return
             
         self.worker_ready[chosen_worker] = False
-        self.next_worker_idx = (chosen_worker + 1) % NUM_WORKERS
+        self.next_worker_idx = (chosen_worker + 1) % self.num_workers
         
         try:
             sct_img = self.sct.grab(self.monitor)
@@ -209,7 +265,6 @@ class RefractifyOverlay(QMainWindow):
             self.frame_counter += 1
             fid = self.frame_counter
             
-            # Dispatch
             if chosen_worker == 0: self.sig_w0.emit(fid, img, self.current_config)
             elif chosen_worker == 1: self.sig_w1.emit(fid, img, self.current_config)
             elif chosen_worker == 2: self.sig_w2.emit(fid, img, self.current_config)
@@ -217,21 +272,17 @@ class RefractifyOverlay(QMainWindow):
             
         except Exception as e:
             logging.error(f"Capture Error: {e}")
-            self.worker_ready[chosen_worker] = True # Release on fail
+            self.worker_ready[chosen_worker] = True
 
     def worker_finished(self, worker_idx):
-        if 0 <= worker_idx < NUM_WORKERS:
+        if 0 <= worker_idx < self.num_workers:
             self.worker_ready[worker_idx] = True
 
     def handle_frame_result(self, frame_id, qImg):
-        # Discard old frames
         if frame_id > self.last_displayed_frame:
             self.last_displayed_frame = frame_id
-            
             qImg.setDevicePixelRatio(self.devicePixelRatio())
             self.label.setPixmap(QPixmap.fromImage(qImg))
-        else:
-             pass # logging.debug(f"Dropped out-of-order frame {frame_id}")
 
     def update_config(self, res_x, res_y, diag_inch, dist_cm, pupil_mm, strength, scale=1.0, fps_limit=60):
         if abs(scale - self.current_scale) > 0.01:
@@ -281,8 +332,3 @@ class RefractifyOverlay(QMainWindow):
         for t in self.threads:
             t.wait()
         super().closeEvent(event)
-    
-    # Important: Call init_signals in __init__
-    # But wait, we define signals as class attribute.
-    # self.sig_w0 is valid in __init__.
-        
