@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import mss
 from PyQt6.QtWidgets import QMainWindow, QApplication, QLabel
-from PyQt6.QtCore import Qt, QTimer, QPoint
+from PyQt6.QtCore import Qt, QTimer, QPoint, QThread, pyqtSignal, QObject
 from PyQt6.QtGui import QImage, QPixmap, QColor
 import win32gui
 import win32con
@@ -15,217 +15,215 @@ from logic import RefractifyLogic
 # Windows API constants
 WDA_NONE = 0x00000000
 WDA_MONITOR = 0x00000001
-WDA_EXCLUDEFROMCAPTURE = 0x00000011 # This is the magic constant for Windows 10 Vers 2004+
+WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
-class RefractifyOverlay(QMainWindow):
-    def __init__(self, screen_index=0, target_screen=None):
+class CaptureWorker(QObject):
+    # Signal to send processed frame back to Main Thread
+    frame_ready = pyqtSignal(QImage)
+    
+    def __init__(self, monitor_index, initial_config):
         super().__init__()
+        self.monitor_index = monitor_index
+        # Deep copy config to ensure thread safety
+        self.config = initial_config.copy()
+        self.running = True
         self.logic = RefractifyLogic()
         self.sct = mss.mss()
+        self.monitor = self.sct.monitors[monitor_index + 1]
+
+    def update_config(self, new_config):
+        # Called from Main Thread via Signal (usually) or direct if careful
+        # Since this is a simple dict replace, atomic enough for Python
+        self.config = new_config
+
+    def process_loop(self):
+        # We can use a while loop with QThread.msleep or a QTimer within the QThread.
+        # A while loop is clearer for a dedicated worker.
+        while self.running:
+            # Throttle logic
+            fps_limit = self.config.get('fps_limit', 60)
+            target_interval = 1.0 / max(1, fps_limit)
+            
+            # Start timer
+            start_time = cv2.getTickCount()
+            
+            if self.config['strength'] <= 0.01:
+                # If effect is off, we can sleep longer or send empty/transparent
+                # For overlay, best to just send nothing or clear?
+                # The main thread handles clear if strength is 0. 
+                # We just verify here to save CPU.
+                QThread.msleep(100)
+                continue
+
+            try:
+                # 1. Capture
+                sct_img = self.sct.grab(self.monitor)
+                img = np.array(sct_img) 
+                
+                # 2. Process
+                res_x = self.config['res_x']
+                res_y = self.config['res_y']
+                diag = self.config['diag_inch']
+                dist = self.config['dist_cm']
+                pupil = self.config['pupil_mm']
+                strength = self.config['strength']
+                
+                blur_b, blur_g = self.logic.calculate_blur_radii(res_x, res_y, diag, dist, pupil)
+                
+                # OpenCV Blur
+                b, g, r, a = cv2.split(img)
+                if blur_b > 0.1:
+                    k = int(blur_b * 6) | 1
+                    b = cv2.GaussianBlur(b, (k, k), blur_b)
+                if blur_g > 0.1:
+                    k = int(blur_g * 6) | 1
+                    g = cv2.GaussianBlur(g, (k, k), blur_g)
+                
+                merged = cv2.merge([b, g, r, a])
+                
+                if strength < 1.0:
+                    final = cv2.addWeighted(img, 1.0 - strength, merged, strength, 0)
+                    img = final
+                else:
+                    img = merged
+
+                # 3. Convert to QImage
+                h, w, c = img.shape
+                qImg = QImage(img.data, w, h, 4 * w, QImage.Format.Format_ARGB32)
+                # Need distinct copy because numpy array might be reused/GC'd? 
+                # QImage(data...) shares buffer. 
+                # .copy() creates deep copy safe to send across threads.
+                qImg_copy = qImg.copy()
+                
+                # Device Pixel Ratio is handled in Main Thread display (setPixmap)
+                # OR we can set it here if we pass DPR config.
+                # Usually best to set it on receive.
+                
+                self.frame_ready.emit(qImg_copy)
+
+            except Exception as e:
+                print(f"Worker Error: {e}")
+
+            # Smart Sleep for FPS Cap
+            end_time = cv2.getTickCount()
+            elapsed_sec = (end_time - start_time) / cv2.getTickFrequency()
+            sleep_sec = target_interval - elapsed_sec
+            
+            if sleep_sec > 0:
+                QThread.msleep(int(sleep_sec * 1000))
+    
+    def stop(self):
+        self.running = False
+
+
+class RefractifyOverlay(QMainWindow):
+    # Internal signal to safely pass config to worker
+    update_worker_config_signal = pyqtSignal(dict)
+    
+    def __init__(self, screen_index=0, target_screen=None):
+        super().__init__()
         self.screen_index = screen_index
+        self.sct = mss.mss()
+        self.monitor = self.sct.monitors[screen_index + 1]
         
-        # Configuration (Default values, will be updated by Main controller)
-        self.config_res_x = 1920
-        self.config_res_y = 1080
-        self.config_diag_inch = 24
-        self.config_dist_cm = 50
-        self.config_pupil_mm = 6.5
-        self.config_strength = 0.0 # 0.0 to 1.0
-        
-        # Monitor setup (Capture Source)
-        self.monitor = self.sct.monitors[screen_index + 1] # +1 because 0 is "all monitors"
-        
-        # Physical Geometry from MSS
+        # Initial Geometry Setup
         self.phys_x = self.monitor['left']
         self.phys_y = self.monitor['top']
         self.phys_w = self.monitor['width']
         self.phys_h = self.monitor['height']
         
-        print(f"Overlay {screen_index} Physical Geometry: x={self.phys_x}, y={self.phys_y}, w={self.phys_w}, h={self.phys_h}")
+        # Init Config Dictionary
+        self.worker_config = {
+            'res_x': 1920, 'res_y': 1080,
+            'diag_inch': 24, 'dist_cm': 50,
+            'pupil_mm': 6.5, 'strength': 0.0,
+            'fps_limit': 60
+        }
 
-        # Detect Refresh Rate (Simplified for now, default 60 or try to query)
-        self.refresh_rate = 60 
-        if target_screen:
-             self.refresh_rate = target_screen.refreshRate()
-        
-        # Window Flags
-        self.setWindowFlags(
-            Qt.WindowType.FramelessWindowHint |
-            Qt.WindowType.WindowStaysOnTopHint |
-            Qt.WindowType.Tool |
-            Qt.WindowType.WindowTransparentForInput
-        )
+        # Window Setup
+        self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.WindowStaysOnTopHint | Qt.WindowType.Tool | Qt.WindowType.WindowTransparentForInput)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
-
-        # UI Setup
+        
         self.label = QLabel(self)
-        self.label.setScaledContents(True) 
+        self.label.setScaledContents(True)
         self.setCentralWidget(self.label)
         
-        # Initial Show (Qt tries to place it)
         self.show()
         
-        # Apply Geometry with High DPI Logic
+        # High DPI Geometry
         self.current_scale = 1.0
         self.apply_geometry_scaling()
-
-        # Render Timer
-        self.is_processing = False
-        self.timer = QTimer()
-        self.timer.timeout.connect(self.update_frame)
         
-        # Interval = 1000 / Hz. 
-        # e.g. 60Hz -> 16ms, 144Hz -> 6ms
-        interval = int(1000 / max(30, self.refresh_rate))
-        self.timer.start(interval)
+        # Thread Setup
+        self.thread = QThread()
+        self.worker = CaptureWorker(screen_index, self.worker_config)
+        self.worker.moveToThread(self.thread)
         
-        # Post-Show Window Style Fixes (WinAPI)
+        self.thread.started.connect(self.worker.process_loop)
+        self.worker.frame_ready.connect(self.handle_frame)
+        self.update_worker_config_signal.connect(self.worker.update_config)
+        
+        # Start Thread
+        self.thread.start()
+        
         self.setup_window_ex_style()
 
-    def apply_geometry_scaling(self):
-        # High DPI Fix:
-        # MSS returns Physical Pixels.
-        # Qt setGeometry expects Logical Pixels (Physical / DPR).
+    def handle_frame(self, qImg):
+        # Update device Pixel Ratio on the received image
+        # Because DPR belongs to the window context which is in Main Thread
+        qImg.setDevicePixelRatio(self.devicePixelRatio())
+        self.label.setPixmap(QPixmap.fromImage(qImg))
+
+    def update_config(self, res_x, res_y, diag_inch, dist_cm, pupil_mm, strength, scale=1.0, fps_limit=60):
+        # Main Thread Config Update
         
+        # Geometry check
+        if abs(scale - self.current_scale) > 0.01:
+            self.current_scale = scale
+            self.apply_geometry_scaling()
+            
+        # Clear label if disabled (save drawing cost)
+        if float(strength) <= 0.01:
+            self.label.clear()
+        
+        # Update Worker Config
+        new_conf = {
+            'res_x': res_x, 'res_y': res_y,
+            'diag_inch': diag_inch, 'dist_cm': dist_cm,
+            'pupil_mm': pupil_mm, 'strength': float(strength),
+            'fps_limit': fps_limit
+        }
+        self.update_worker_config_signal.emit(new_conf)
+
+    def apply_geometry_scaling(self):
         dpr = self.devicePixelRatio()
         if dpr == 0: dpr = 1.0
         
-        print(f"Applying Geometry. Physical: {self.phys_w}x{self.phys_h}, DPR: {dpr}")
-        
-        # Calculate Logical Geometry
         log_x = int(self.phys_x / dpr)
         log_y = int(self.phys_y / dpr)
-        # Use current_scale as a tweak multiplier
         log_w = int((self.phys_w / dpr) * self.current_scale)
         log_h = int((self.phys_h / dpr) * self.current_scale)
         
         self.move(log_x, log_y)
         self.resize(log_w, log_h)
         self.label.setGeometry(0, 0, log_w, log_h)
-        print(f"Overlay Resized to Logical: {log_w}x{log_h} (at {log_x},{log_y})")
 
     def resizeEvent(self, event):
-        # ensure label covers window on resize
         self.label.setGeometry(0, 0, self.width(), self.height())
         super().resizeEvent(event)
         
     def setup_window_ex_style(self):
         hwnd = int(self.winId())
-        
-        # 1. Make Click-Through (Transparent to Input)
         ex_style = win32gui.GetWindowLong(hwnd, win32con.GWL_EXSTYLE)
         win32gui.SetWindowLong(hwnd, win32con.GWL_EXSTYLE, ex_style | win32con.WS_EX_LAYERED | win32con.WS_EX_TRANSPARENT)
-        
-        # 2. Exclude from Capture (Prevent infinite mirror effect)
         try:
-            user32 = ctypes.windll.user32
-            # WDA_EXCLUDEFROMCAPTURE = 0x00000011
-            user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
-            # print("Successfully excluded window from capture.")
-        except Exception as e:
-            pass # print(f"Failed to set display affinity: {e}")
-
-    def update_config(self, res_x, res_y, diag_inch, dist_cm, pupil_mm, strength, scale=1.0, fps_limit=60):
-        self.config_res_x = res_x
-        self.config_res_y = res_y
-        self.config_diag_inch = diag_inch
-        self.config_dist_cm = dist_cm
-        self.config_pupil_mm = pupil_mm
-        self.config_strength = float(strength)
-        
-        # Check scaling change
-        if not hasattr(self, 'current_scale'):
-            self.current_scale = 1.0
-            
-        if abs(scale - self.current_scale) > 0.01:
-            self.current_scale = scale
-            self.apply_geometry_scaling()
-
-        # Update FPS Timer
-        target_fps = min(fps_limit, self.refresh_rate)
-        if target_fps < 1: target_fps = 1
-        
-        interval = int(1000 / target_fps)
-        if self.timer.interval() != interval:
-            self.timer.start(interval)
-            print(f"Overlay Timer updated to {target_fps} FPS ({interval}ms)")
-
-    def update_frame(self):
-        # Latency Control: "Discard Strategy"
-        # If we are strictly single-threaded, QTimer won't re-enter.
-        # But if we did async work or process events improperly, it might.
-        # Just in case, and to make the logic explicit:
-        if self.is_processing:
-            return # Drop this frame, we are too slow
-            
-        self.is_processing = True
-        
-        if self.config_strength <= 0.01:
-            self.label.clear()
-            self.is_processing = False
-            return
-            
-        # 1. Capture Screen
-        # mss grab returns raw bytes BGRA
-        try:
-            sct_img = self.sct.grab(self.monitor)
-            img = np.array(sct_img) 
-            # Img is BGRA (Height, Width, 4)
-        except Exception as e:
-            self.is_processing = False
-            print(f"Capture failed: {e}")
-            return
-
-        # 2. Process Image
-        # Calculate blur radii
-        blur_b_rad, blur_g_rad = self.logic.calculate_blur_radii(
-            self.config_res_x, self.config_res_y, 
-            self.config_diag_inch, self.config_dist_cm, self.config_pupil_mm
-        )
-        
-        sigma_b = blur_b_rad
-        sigma_g = blur_g_rad
-        
-        # Split channels
-        # mss gives BGRA. Refractify modifies Blue and Green.
-        b, g, r, a = cv2.split(img)
-        
-        if sigma_b > 0.1:
-            # optimize: if kernel is too large, it's slow. Cap?
-             ksize_b = int(sigma_b * 6) | 1 # ensure odd
-             b = cv2.GaussianBlur(b, (ksize_b, ksize_b), sigma_b)
-             
-        if sigma_g > 0.1:
-             ksize_g = int(sigma_g * 6) | 1
-             g = cv2.GaussianBlur(g, (ksize_g, ksize_g), sigma_g)
-
-        # Merge back
-        merged = cv2.merge([b, g, r, a])
-        
-        if self.config_strength < 1.0:
-            # Use beta blending for speed if possible
-            alpha = 1.0 - self.config_strength
-            beta = self.config_strength
-            
-            final_bgr = cv2.addWeighted(img, alpha, merged, beta, 0)
-            img = final_bgr
-        else:
-            img = merged
-
-        # 3. Convert to QImage
-        height, width, channel = img.shape
-        bytesPerLine = 4 * width
-        
-        qImg = QImage(img.data, width, height, bytesPerLine, QImage.Format.Format_ARGB32)
-        
-        # CRITICAL FIX: Tell Qt this image has High DPI content
-        dpr = self.devicePixelRatio()
-        qImg.setDevicePixelRatio(dpr)
-        
-        self.label.setPixmap(QPixmap.fromImage(qImg))
-        self.is_processing = False
+            ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, 0x00000011)
+        except:
+            pass
 
     def closeEvent(self, event):
-        self.timer.stop()
+        self.worker.stop()
+        self.thread.quit()
+        self.thread.wait()
         super().closeEvent(event)
