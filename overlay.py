@@ -25,12 +25,11 @@ except ImportError:
 logging.basicConfig(filename='refractify_debug_gpu.log', level=logging.DEBUG, 
                     format='%(asctime)s %(levelname)s: %(message)s')
 
-# GPU Acceleration is DISABLED by default to prevent DLL errors
-# We rely on DXCam (High Speed Capture) + CPU Processing (8 Workers)
-# which is sufficient for >60 FPS
+# GPU Acceleration - ENABLED (User has installed CUDA)
+# Falls back to CPU if CUDA verification fails
 HAS_GPU = False
-# To re-enable GPU, set this to True and ensure CUDA 12.x Toolkit is installed
-ENABLE_GPU_EXPERIMENTAL = False
+# GPU mode enabled - will verify CUDA functionality on startup
+ENABLE_GPU_EXPERIMENTAL = True
 
 if ENABLE_GPU_EXPERIMENTAL:
     try:
@@ -80,17 +79,20 @@ class ProcessingWorkerCPU(QObject):
             )
             blur_b, blur_g = self.logic.calculate_blur_radii(res_x, res_y, diag, dist, pupil)
             
-            # Use NumPy slicing instead of cv2.split (2.4x faster!)
-            # Work directly on a copy to avoid modifying original
-            result = img_array.copy()
+            # MICRO-OPTIMIZATION: Faster copy using np.array with copy=True
+            # This ensures we always get a copy while being faster than .copy()
+            result = np.array(img_array, copy=True)
             
             # Apply GaussianBlur directly to channels (no split/merge overhead)
+            # OPTIMIZED: Smaller kernel size for speed (4x instead of 6x)
             if blur_b > 0.1:
-                k = int(blur_b * 6) | 1
+                k = int(blur_b * 4) | 1  # Reduced from 6 to 4 for speed
+                k = min(k, 31)  # Cap kernel size to prevent extreme slowdown
                 result[:, :, 0] = cv2.GaussianBlur(result[:, :, 0], (k, k), blur_b)
             
             if blur_g > 0.1:
-                k = int(blur_g * 6) | 1
+                k = int(blur_g * 4) | 1  # Reduced from 6 to 4 for speed  
+                k = min(k, 31)
                 result[:, :, 1] = cv2.GaussianBlur(result[:, :, 1], (k, k), blur_g)
             
             # Blending: result is the blurred version
