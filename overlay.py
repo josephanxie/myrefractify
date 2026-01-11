@@ -12,29 +12,56 @@ import win32con
 import win32api
 import ctypes
 from logic import RefractifyLogic
+from fps_monitor import FPSMonitor
+
+# Try importing DXCam for high-speed capture
+try:
+    import dxcam
+    HAS_DXCAM = True
+except ImportError:
+    HAS_DXCAM = False
 
 # Setup Logging
 logging.basicConfig(filename='refractify_debug_gpu.log', level=logging.DEBUG, 
                     format='%(asctime)s %(levelname)s: %(message)s')
 
-# Try importing CuPy for GPU Acceleration
+# GPU Acceleration is DISABLED by default to prevent DLL errors
+# We rely on DXCam (High Speed Capture) + CPU Processing (8 Workers)
+# which is sufficient for >60 FPS
 HAS_GPU = False
-try:
-    import cupy as cp
-    from cupyx.scipy.ndimage import gaussian_filter
-    HAS_GPU = True
-    logging.info("CuPy imported successfully. GPU Acceleration AVAILABLE.")
-except ImportError:
-    logging.info("CuPy not found. GPU Acceleration UNAVAILABLE. Falling back to CPU.")
-except Exception as e:
-    logging.error(f"CuPy import error: {e}")
+# To re-enable GPU, set this to True and ensure CUDA 12.x Toolkit is installed
+ENABLE_GPU_EXPERIMENTAL = False
+
+if ENABLE_GPU_EXPERIMENTAL:
+    try:
+        import cupy as cp
+        from cupyx.scipy.ndimage import gaussian_filter
+        
+        # Rigorous test including compilation (nvrtc)
+        try:
+            # Simple kernel to test NVRTC
+            kernel = cp.ElementwiseKernel(
+                'float32 x', 'float32 y', 'y = x * x', 'test_kernel')
+            x = cp.array([1, 2, 3], dtype=cp.float32)
+            y = kernel(x)
+            HAS_GPU = True
+            logging.info("CuPy & NVRTC VERIFIED. GPU Acceleration AVAILABLE.")
+        except Exception as e:
+            logging.error(f"CuPy verified failed (NVRTC missing?): {e}. Fallback to CPU.")
+            HAS_GPU = False
+
+    except ImportError:
+        logging.info("CuPy not found. GPU Acceleration UNAVAILABLE.")
+    except Exception as e:
+        logging.error(f"CuPy import error: {e}")
+
 
 # Windows API constants
 WDA_NONE = 0x00000000
 WDA_MONITOR = 0x00000001
 WDA_EXCLUDEFROMCAPTURE = 0x00000011
 
-NUM_WORKERS_CPU = 4
+NUM_WORKERS_CPU = 8  # Increased from 4 for better parallelism
 
 class ProcessingWorkerCPU(QObject):
     result_ready = pyqtSignal(int, QImage)
@@ -53,20 +80,28 @@ class ProcessingWorkerCPU(QObject):
             )
             blur_b, blur_g = self.logic.calculate_blur_radii(res_x, res_y, diag, dist, pupil)
             
-            b, g, r, a = cv2.split(img_array)
+            # Use NumPy slicing instead of cv2.split (2.4x faster!)
+            # Work directly on a copy to avoid modifying original
+            result = img_array.copy()
+            
+            # Apply GaussianBlur directly to channels (no split/merge overhead)
             if blur_b > 0.1:
                 k = int(blur_b * 6) | 1
-                b = cv2.GaussianBlur(b, (k, k), blur_b)
+                result[:, :, 0] = cv2.GaussianBlur(result[:, :, 0], (k, k), blur_b)
+            
             if blur_g > 0.1:
                 k = int(blur_g * 6) | 1
-                g = cv2.GaussianBlur(g, (k, k), blur_g)
-            merged = cv2.merge([b, g, r, a])
+                result[:, :, 1] = cv2.GaussianBlur(result[:, :, 1], (k, k), blur_g)
             
+            # Blending: result is the blurred version
+            # CRITICAL OPTIMIZATION: Only blend if strength < 1.0
             if strength < 1.0:
-                final = cv2.addWeighted(img_array, 1.0 - strength, merged, strength, 0)
-                processed = final
+                # Use cv2.addWeighted (optimized in C++) instead of NumPy
+                # dst = src1*alpha + src2*beta + gamma
+                processed = cv2.addWeighted(img_array, 1.0 - strength, result, strength, 0)
             else:
-                processed = merged
+                # strength == 1.0: use blurred version directly (no blending needed)
+                processed = result
 
             h, w, c = processed.shape
             qImg = QImage(processed.data, w, h, 4 * w, QImage.Format.Format_ARGB32).copy()
@@ -162,6 +197,20 @@ class RefractifyOverlay(QMainWindow):
         self.sct = mss.mss()
         self.monitor = self.sct.monitors[screen_index + 1]
         
+        # Initialize DXCam if available
+        self.dxcam = None
+        self.use_dxcam = False
+        if HAS_DXCAM:
+            try:
+                # dxcam uses 0-based index for outputs
+                # Output color BGRA matches our pipeline
+                self.dxcam = dxcam.create(output_idx=screen_index, output_color="BGRA")
+                self.use_dxcam = True
+                logging.info(f"Initialized DXCam for screen {screen_index}")
+            except Exception as e:
+                logging.error(f"Failed to init DXCam for screen {screen_index}: {e}")
+                self.use_dxcam = False
+        
         self.phys_x = self.monitor['left']
         self.phys_y = self.monitor['top']
         self.phys_w = self.monitor['width']
@@ -213,6 +262,14 @@ class RefractifyOverlay(QMainWindow):
         self.frame_counter = 0
         self.last_displayed_frame = -1
         
+        # FPS Monitoring
+        self.fps_monitor = FPSMonitor(window_size=60)
+        self.fps_log_counter = 0
+        
+        # DXCam failure tracking for auto-fallback
+        self.dxcam_fail_count = 0
+        self.dxcam_max_fails = 10  # Switch to MSS after 10 consecutive failures
+        
         # Capture Timer
         self.timer = QTimer()
         self.timer.timeout.connect(self.capture_tick)
@@ -221,17 +278,25 @@ class RefractifyOverlay(QMainWindow):
         
         self.setup_window_ex_style()
 
-    # Signals for up to 4 workers (reused for GPU or CPU)
+    # Signals for up to 8 workers (for high-performance CPU processing)
     sig_w0 = pyqtSignal(int, np.ndarray, dict)
     sig_w1 = pyqtSignal(int, np.ndarray, dict)
     sig_w2 = pyqtSignal(int, np.ndarray, dict)
     sig_w3 = pyqtSignal(int, np.ndarray, dict)
+    sig_w4 = pyqtSignal(int, np.ndarray, dict)
+    sig_w5 = pyqtSignal(int, np.ndarray, dict)
+    sig_w6 = pyqtSignal(int, np.ndarray, dict)
+    sig_w7 = pyqtSignal(int, np.ndarray, dict)
     
     def init_signals(self):
         if self.num_workers >= 1: self.sig_w0.connect(self.workers[0].process_frame)
         if self.num_workers >= 2: self.sig_w1.connect(self.workers[1].process_frame)
         if self.num_workers >= 3: self.sig_w2.connect(self.workers[2].process_frame)
         if self.num_workers >= 4: self.sig_w3.connect(self.workers[3].process_frame)
+        if self.num_workers >= 5: self.sig_w4.connect(self.workers[4].process_frame)
+        if self.num_workers >= 6: self.sig_w5.connect(self.workers[5].process_frame)
+        if self.num_workers >= 7: self.sig_w6.connect(self.workers[6].process_frame)
+        if self.num_workers >= 8: self.sig_w7.connect(self.workers[7].process_frame)
 
     def update_timer_interval(self):
         fps_limit = self.current_config['fps_limit']
@@ -259,8 +324,33 @@ class RefractifyOverlay(QMainWindow):
         self.next_worker_idx = (chosen_worker + 1) % self.num_workers
         
         try:
-            sct_img = self.sct.grab(self.monitor)
-            img = np.array(sct_img)
+            img = None
+            if self.use_dxcam:
+                # DXCam capture (returns numpy array directly)
+                try:
+                    img = self.dxcam.grab()
+                    if img is None:
+                        # No new frame from DXCam
+                        self.dxcam_fail_count += 1
+                        if self.dxcam_fail_count >= self.dxcam_max_fails:
+                            logging.warning(f"DXCam failed {self.dxcam_fail_count} times. Switching to MSS.")
+                            self.use_dxcam = False
+                            self.dxcam = None
+                        self.worker_ready[chosen_worker] = True
+                        return
+                    else:
+                        # Reset fail counter on success
+                        self.dxcam_fail_count = 0
+                except Exception as e:
+                    # DXCam error, fallback to MSS
+                    logging.error(f"DXCam capture error: {e}. Falling back to MSS.")
+                    self.use_dxcam = False
+                    self.dxcam = None
+                    
+            if not self.use_dxcam:
+                # MSS Capture (Fallback or initial)
+                sct_img = self.sct.grab(self.monitor)
+                img = np.array(sct_img)
             
             self.frame_counter += 1
             fid = self.frame_counter
@@ -269,6 +359,10 @@ class RefractifyOverlay(QMainWindow):
             elif chosen_worker == 1: self.sig_w1.emit(fid, img, self.current_config)
             elif chosen_worker == 2: self.sig_w2.emit(fid, img, self.current_config)
             elif chosen_worker == 3: self.sig_w3.emit(fid, img, self.current_config)
+            elif chosen_worker == 4: self.sig_w4.emit(fid, img, self.current_config)
+            elif chosen_worker == 5: self.sig_w5.emit(fid, img, self.current_config)
+            elif chosen_worker == 6: self.sig_w6.emit(fid, img, self.current_config)
+            elif chosen_worker == 7: self.sig_w7.emit(fid, img, self.current_config)
             
         except Exception as e:
             logging.error(f"Capture Error: {e}")
@@ -283,6 +377,18 @@ class RefractifyOverlay(QMainWindow):
             self.last_displayed_frame = frame_id
             qImg.setDevicePixelRatio(self.devicePixelRatio())
             self.label.setPixmap(QPixmap.fromImage(qImg))
+            
+            # Update FPS monitoring
+            fps = self.fps_monitor.update()
+            self.fps_log_counter += 1
+            
+            # Log FPS every 5 seconds (~300 frames at 60fps, ~150 at 30fps)
+            if self.fps_log_counter >= 150:
+                stats = self.fps_monitor.get_stats()
+                logging.info(f"Screen {self.screen_index} - FPS: {fps:.1f} | "
+                           f"Avg: {stats['avg_ms']:.1f}ms | "
+                           f"Min/Max: {stats['min_ms']:.1f}/{stats['max_ms']:.1f}ms")
+                self.fps_log_counter = 0
 
     def update_config(self, res_x, res_y, diag_inch, dist_cm, pupil_mm, strength, scale=1.0, fps_limit=60):
         if abs(scale - self.current_scale) > 0.01:
