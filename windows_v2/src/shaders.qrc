@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/">
+        <file>shaders/blur.vert</file>
+        <file>shaders/blur.frag</file>
+    </qresource>
+</RCC>
