@@ -1,16 +1,17 @@
 $ErrorActionPreference = "Stop"
 
 $scriptDir = $PSScriptRoot
-$distDir = "$scriptDir\dist"
+$distDir = "$projectRoot\build\release"
 $installDir = "$env:LOCALAPPDATA\RefractifyWindows"
 $exePath = "$installDir\RefractifyWindows.exe"
 $shortcutPath = "$env:USERPROFILE\Desktop\Refractify V2.lnk"
 
 Write-Host "Installing Refractify Windows V2..."
 
-# 1. Verify source
+$distDir = "$projectRoot\build\release"
+# Note: Copied from build dir which seems to have DLLs ready
 if (-not (Test-Path $distDir)) {
-    Write-Error "Distribution directory 'dist' not found. Please run package.ps1 first."
+    Write-Error "Build directory 'build/release' not found. Please build first."
 }
 
 # 2. Copy files to Install Directory
