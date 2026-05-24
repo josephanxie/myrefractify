@@ -14,26 +14,46 @@ if (Test-Path $distDir) {
 }
 New-Item -ItemType Directory -Force -Path $distDir | Out-Null
 
-# 2. Copy Executable
-if (-not (Test-Path $exePath)) {
-    Write-Error "Executable not found at $exePath. Please build the project first."
-}
-Copy-Item $exePath $distDir
+# 2. Copy Executable and Dependencies from build/release
+# Since windeployqt failed earlier but build/release seems populated with DLLs, 
+# we will manually copy necessary files and filter out build artifacts.
 
-# 3. Run windeployqt to bundle dependencies
-# Need to find windeployqt. trying standard Qt location or PATH
-$windeployqt = "windeployqt"
-try {
-    $cmd = Get-Command $windeployqt -ErrorAction Stop
-} catch {
-    # Try logic to find it if not in path (simplification: assume user has it since they dev Qt)
-    Write-Warning "windeployqt not found in PATH. Ensure you are running in a Qt Developer Command Prompt."
-    exit 1
+if (-not (Test-Path $buildDir)) {
+    Write-Error "Build directory not found at $buildDir. Please build the project first."
 }
 
-Write-Host "Running windeployqt..."
-& $windeployqt "$distDir\$exeName" --release --no-translations --no-opengl-sw --no-system-d3d-compiler
+Write-Host "Copying files from build directory..."
+$exclude = @(
+    "*.ninja*", 
+    "CMake*", 
+    "*_autogen", 
+    "*.tga", 
+    "*.lib", 
+    "*.exp", 
+    "*.obj",
+    "*.ilk",
+    "*.pdb"
+)
 
-# 4. Copy any other assets if needed (nothing for now, resources embedded in QRC)
+Get-ChildItem -Path $buildDir -Recurse | ForEach-Object {
+    $relPath = $_.FullName.Substring($buildDir.Length + 1)
+    $destPath = Join-Path $distDir $relPath
+    
+    # Check exclusions
+    $skip = $false
+    foreach ($pattern in $exclude) {
+        if ($_.Name -like $pattern) { $skip = $true; break }
+    }
+    
+    if (-not $skip) {
+        if ($_.PSIsContainer) {
+            New-Item -ItemType Directory -Force -Path $destPath | Out-Null
+        }
+        else {
+            Copy-Item $_.FullName $destPath -Force
+        }
+    }
+}
 
 Write-Host "Packaging complete. Output in: $distDir"
+

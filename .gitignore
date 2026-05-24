@@ -1,10 +1,100 @@
+# Python
 __pycache__/
-*.spec
-build/
+*.py[cod]
+*$py.class
+*.pyd
+
+# Environments
+.env
+#.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Distribution / packaging
 dist/
-.venv/
-.idea/
-.vscode/
+build/
+*.spec
+
+# Logs
 *.log
-debug_*.png
-RefractifyWindows.spec
+perf_results.txt
+performance_output.txt
+
+# IDEs
+.vscode/
+.idea/
+
+# Windows
+*.exe
+*.dll
+*.exp
+*.lib
+
+# >>> codex-program-backup-ignore >>>
+# Local dependency and build artifacts
+.venv/
+venv/
+env/
+myvenv/
+ggvenv/
+node_modules/
+__pycache__/
+*.py[cod]
+.uv-cache/
+.cache/
+dist/
+build/
+out/
+output/
+outputs/
+runs/
+logs/
+temp/
+tmp/
+*.log
+.DS_Store
+Thumbs.db
+
+# Local secrets and browser/session state
+.env
+.env.*
+*.pem
+*.p12
+*.pfx
+id_rsa
+id_ed25519
+*token*
+*secret*
+*credential*
+*cookies.txt
+*Cookie*
+*Cookies*
+*Trust Tokens*
+
+# Large generated data and binaries that GitHub rejects or should not version
+*.dmp
+*.DMP
+*.mp3
+*.wav
+*.mp4
+*.avi
+*.mkv
+*.pdf
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.safetensors
+*.pt
+*.pth
+*.onnx
+*.engine
+*.dll
+*.pdb
+*.exe
+*.pkg
+# <<< codex-program-backup-ignore <<<
