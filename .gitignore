@@ -35,6 +35,7 @@ performance_output.txt
 
 # >>> codex-program-backup-ignore >>>
 # Local dependency and build artifacts
+windows_v1/
 .venv/
 venv/
 env/
